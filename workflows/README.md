@@ -2,7 +2,7 @@
 
 The workflow YAMLs live in [`.github/workflows/`](../.github/workflows/) (GitHub requires reusable workflows there); this folder documents the contract a product repo must satisfy to call them. The shared agent-runner step is the composite action [`.github/actions/run-agent`](../.github/actions/run-agent/action.yml), which every workflow reaches through the department sync checkout.
 
-Deploy/release workflows are deliberately absent — they are product-specific and are created at product onboarding (`docs/onboarding/`).
+Deploy workflows are deliberately absent — they are product-specific and are created at product onboarding (`docs/onboarding/`). The release *bookkeeping* is here: [`release.yml`](../.github/workflows/release.yml) flips a PBI to `status:released` and closes it once its feature PR is on production; the product's caller runs it after each successful deploy and passes the deployed commit.
 
 ## What every workflow does (design §5, §8, §2)
 
@@ -115,7 +115,7 @@ gh label create "approved-by-agent" --color C2E0C6 --description "Reviewer agent
 
 ## How the phases chain
 
-`status:intake` → intake agent → (`ready` flips to `status:design`) → architect opens design PR → **human merges it (gate 1)** (gate rhythm, decided 2026-08-12: review as soon as ready — a design PR waits only for the PO, never for a calendar) → `design-merged` flips to `status:build` → build pipeline (backend → frontend → draft PR → tests → documentation draft → reviewer, max one internal fix round per stage) → zero blockers → PR leaves draft and awaits **gate 2** → human comments trigger `fix.yml` (same PR, new commits, reviewer pre-check) → human merges. If the build pipeline pauses (blocked / findings remain), it says so on the issue; re-applying `status:build` runs another pass on the same branch.
+`status:intake` → intake agent → (`ready` flips to `status:design`) → architect opens design PR → **human merges it (gate 1)** (gate rhythm, decided 2026-08-12: review as soon as ready — a design PR waits only for the PO, never for a calendar) → `design-merged` flips to `status:build` → build pipeline (backend → frontend → draft PR → tests → documentation draft → reviewer, max one internal fix round per stage) → zero blockers → PR leaves draft and awaits **gate 2** → human comments trigger `fix.yml` (same PR, new commits, reviewer pre-check) → human merges → the product's deploy puts the merge on production → `release.yml` flips the PBI to `status:released` and closes it (a merge that has not reached production stays `status:build` until a deploy contains it). If the build pipeline pauses (blocked / findings remain), it says so on the issue; re-applying `status:build` runs another pass on the same branch.
 
 ## RESULT lines (what workflows branch on)
 
