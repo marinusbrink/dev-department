@@ -1,0 +1,100 @@
+# Reusable: release bookkeeping (§5 — the last step of a PBI's life). No agent runs here.
+# The caller triggers after the product's deploy workflow has put a commit on production and passes that commit.
+# Every open PBI in status:build whose feature PR (head branch feature/<issue>) is merged and contained in the
+# deployed commit is flipped to status:released, commented and closed. A PBI whose merge has not reached
+# production yet (deploy failed, or was skipped) is left alone and picked up by the next successful deploy.
+# Merging stays the human act (gate 2); this only records what production already runs.
+name: dept-release
+
+on:
+  workflow_call:
+    inputs:
+      deployed-sha:
+        description: The commit the product's deploy workflow just released to production
+        required: true
+        type: string
+      deploy-run-url:
+        description: Link to the deploy run, quoted in the issue comment
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: dept-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  gate:
+    name: Kill switch (AGENTS_ENABLED, §8)
+    runs-on: ubuntu-latest
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+    steps:
+      - id: check
+        run: |
+          if [ "${{ vars.AGENTS_ENABLED }}" = "false" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "AGENTS_ENABLED=false — kill switch active, exiting cleanly."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  released:
+    name: Flip released PBIs to status:released
+    needs: gate
+    if: needs.gate.outputs.enabled == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DEPLOYED: ${{ inputs.deployed-sha }}
+          RUN_URL: ${{ inputs.deploy-run-url }}
+        run: |
+          set -euo pipefail
+          SHORT="${DEPLOYED:0:7}"
+          WHERE="production (\`${SHORT}\`)"
+          if [ -n "$RUN_URL" ]; then WHERE="production (\`${SHORT}\`, [deploy run](${RUN_URL}))"; fi
+
+          released=0
+          for ISSUE in $(gh issue list --repo "$REPO" --state open --label "status:build" --limit 200 --json number -q '.[].number'); do
+            # The feature PR of a PBI is the merged PR from its feature/<issue> branch (build.yml).
+            PR_JSON=$(gh pr list --repo "$REPO" --head "feature/${ISSUE}" --state merged --limit 1 --json number,mergeCommit -q '.[0] // empty')
+            if [ -z "$PR_JSON" ]; then
+              echo "#${ISSUE}: no merged feature PR yet — still in build."
+              continue
+            fi
+            PR=$(printf '%s' "$PR_JSON" | jq -r '.number')
+            MERGE=$(printf '%s' "$PR_JSON" | jq -r '.mergeCommit.oid // empty')
+            if [ -z "$MERGE" ]; then
+              echo "::warning::#${ISSUE}: feature PR #${PR} is merged but has no merge commit — skipped."
+              continue
+            fi
+            # Contained in the deployed commit: the deployed commit is not behind the merge commit.
+            BEHIND=$(gh api "repos/${REPO}/compare/${MERGE}...${DEPLOYED}" -q '.behind_by')
+            if [ "$BEHIND" != "0" ]; then
+              echo "#${ISSUE}: feature PR #${PR} is merged but not in ${SHORT} yet — left in build."
+              continue
+            fi
+            gh issue edit "$ISSUE" --repo "$REPO" --add-label "status:released"
+            gh issue edit "$ISSUE" --repo "$REPO" --remove-label "status:build" || true
+            gh issue close "$ISSUE" --repo "$REPO" --reason completed --comment \
+              "✅ Released: feature PR #${PR} is live on ${WHERE} → \`status:released\`."
+            released=$((released + 1))
+          done
+          echo "Released ${released} PBI(s) with ${SHORT}."
+
+  report-failure:
+    name: Failure is visible (§1, §8)
+    needs: [gate, released]
+    if: always() && needs.gate.outputs.enabled == 'true' && contains(needs.*.result, 'failure')
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "::error::Release bookkeeping failed for ${{ inputs.deployed-sha }} — PBIs released by this deploy may still show status:build. Re-run this workflow; it is idempotent."
+          exit 1
